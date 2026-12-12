@@ -116,14 +116,16 @@ fn main() -> Result<()> {
                 verbose,
             })?;
             println!(
-                "distinct_keys={} reused={} pending={} attempted={} matched={} not_found={} ambiguous={}",
+                "distinct_keys={} reused={} pending={} attempted={} matched={} not_found={} ambiguous={} refused={} not_full_keys={}",
                 result.distinct_keys,
                 result.reused,
                 result.pending,
                 result.attempted,
                 result.matched,
                 result.not_found,
-                result.ambiguous
+                result.ambiguous,
+                result.refused,
+                result.not_full_keys
             );
         }
         Some(Command::ChemicalIndex { index, from_db, endpoint }) => {

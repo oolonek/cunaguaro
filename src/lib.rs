@@ -9,10 +9,16 @@ pub mod taxon_index;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, params};
+use taxon_names::wikidata_lookup::{FieldValues, Items, Qid};
+use taxon_names::{Details, NameAnswer, Rank, Spellings};
+
+const CATALOGUE_OF_LIFE: &str = "P10585";
+const IDENTIFIERS: [&str; 4] = [CATALOGUE_OF_LIFE, "P846", "P14607", "P3151"];
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS taxon_resolutions (
@@ -50,32 +56,49 @@ pub struct Outcome {
 struct Match {
     qid: String,
     catalogue_of_life_id: Option<String>,
-    identifiers: Vec<(String, String)>,
+    identifiers: FieldValues,
 }
 
-fn resolve(index: &Connection, name: &str) -> Result<Match> {
-    let mut qids = index.prepare_cached("SELECT qid FROM wikidata_taxon_names WHERE name=?1 ORDER BY qid")?;
-    let found = qids.query_map([name], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let qid = match found.as_slice() {
-        [] => bail!("{name}: no unambiguous Wikidata taxon with an exact P225 name"),
-        [qid] => qid,
-        _ => bail!("{name}: ambiguous Wikidata items: {}", found.join(", ")),
-    };
-    let mut query = index.prepare_cached(
-        "SELECT property, identifier FROM wikidata_taxon_ids WHERE qid=?1 ORDER BY property, identifier"
+/// Decides with `taxon-names` from the snapshot items each spelling of `name` finds.
+fn resolve(index: &Connection, details: &Details, name: &str) -> Result<Match> {
+    let spellings = Spellings::new(name);
+    let mut names = index.prepare_cached("SELECT qid FROM wikidata_taxon_names WHERE name=?1")?;
+    let mut identifiers = index.prepare_cached(
+        "SELECT property, identifier FROM wikidata_taxon_ids WHERE qid=?1"
     )?;
-    let identifiers = query.query_map([qid], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut col = identifiers.iter().filter(|(property, _)| property == "P10585").map(|(_, id)| id);
-    let catalogue_of_life_id = col.next().cloned();
-    if col.next().is_some() {
-        bail!("{name}: multiple Catalogue of Life IDs for {qid}");
+    let mut answers = BTreeMap::new();
+    for spelling in spellings.iter() {
+        let mut items = Items::new();
+        let mut rows = names.query([spelling])?;
+        while let Some(row) = rows.next()? {
+            let text = row.get_ref(0)?.as_str()?;
+            let item: Qid = text.parse()
+                .with_context(|| format!("taxon index holds an invalid QID for {spelling}"))?;
+            let values = items.entry(item).or_default();
+            let mut found = identifiers.query([text])?;
+            while let Some(identifier) = found.next()? {
+                values.entry(identifier.get(0)?).or_default().insert(identifier.get(1)?);
+            }
+        }
+        answers.insert(spelling, items);
     }
-    Ok(Match { qid: qid.clone(), catalogue_of_life_id, identifiers })
+    match details.decide(&spellings, &answers) {
+        NameAnswer::Matched(taxon) => {
+            let catalogue_of_life_id = taxon.identifiers.get(CATALOGUE_OF_LIFE)
+                .filter(|values| values.len() == 1)
+                .and_then(|values| values.first().cloned());
+            Ok(Match { qid: taxon.item.to_string(), catalogue_of_life_id, identifiers: taxon.identifiers })
+        }
+        NameAnswer::Ambiguous(items) => {
+            let mut found: Vec<String> = items.iter().map(Qid::to_string).collect();
+            found.sort_unstable();
+            bail!("{name}: ambiguous Wikidata items: {}", found.join(", "))
+        }
+        NameAnswer::Unmatched => bail!("{name}: no unambiguous Wikidata taxon with an exact P225 name"),
+    }
 }
 
-/// Match exact P225 names against a complete shared read-only QLever snapshot.
+/// Match P225 names, as written and capitalised, against a complete shared read-only QLever snapshot.
 /// Successful results are reused only for the same snapshot generation; errors retry.
 /// All matched P10585/P846/P14607/P3151 identifiers are retained with their property.
 pub fn enrich(database: &Path, index_path: &Path, verbose: bool, refresh: bool) -> Result<Vec<Outcome>> {
@@ -84,6 +107,7 @@ pub fn enrich(database: &Path, index_path: &Path, verbose: bool, refresh: bool) 
     index.execute_batch("BEGIN")?;
     let generation = taxon_index::generation(&index)?
         .with_context(|| format!("taxon index {} has no complete snapshot; run cunaguaro taxon-index --index {}", index_path.display(), index_path.display()))?;
+    let details = Details::new(Rank::Omitted, IDENTIFIERS)?;
     let mut db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .with_context(|| format!("open existing flock database {}", database.display()))?;
     db.pragma_update(None, "foreign_keys", "ON")?;
@@ -107,9 +131,9 @@ pub fn enrich(database: &Path, index_path: &Path, verbose: bool, refresh: bool) 
                 error: None, reused: true });
             continue;
         }
-        let (qid, catalogue_of_life_id, identifiers, error) = match resolve(&index, &name) {
+        let (qid, catalogue_of_life_id, identifiers, error) = match resolve(&index, &details, &name) {
             Ok(found) => (Some(found.qid), found.catalogue_of_life_id, found.identifiers, None),
-            Err(error) => (None, None, Vec::new(), Some(format!("{error:#}"))),
+            Err(error) => (None, None, FieldValues::new(), Some(format!("{error:#}"))),
         };
         tx.execute(
             "INSERT INTO taxon_resolutions(taxon_id,qid,catalogue_of_life_id,error) VALUES(?1,?2,?3,?4)
@@ -118,9 +142,11 @@ pub fn enrich(database: &Path, index_path: &Path, verbose: bool, refresh: bool) 
             params![taxon_id, qid, catalogue_of_life_id, error]
         )?;
         tx.execute("DELETE FROM taxon_resolution_ids WHERE taxon_id=?1", [taxon_id])?;
-        for (property, identifier) in identifiers {
-            tx.execute("INSERT INTO taxon_resolution_ids(taxon_id,property,identifier) VALUES(?1,?2,?3)",
-                params![taxon_id, property, identifier])?;
+        for (property, values) in &identifiers {
+            for identifier in values {
+                tx.execute("INSERT INTO taxon_resolution_ids(taxon_id,property,identifier) VALUES(?1,?2,?3)",
+                    params![taxon_id, property, identifier])?;
+            }
         }
         tx.execute(
             "INSERT INTO taxon_resolution_versions(taxon_id,generation) VALUES(?1,?2)

@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use chemical_identity::InChIKey;
 use rusqlite::{Connection, OpenFlags};
 
 // A source-table inventory, not a list of Wikidata item classes. Views are derived.
@@ -263,17 +264,6 @@ fn log_taxa(db: &Connection, log: &mut impl Write) -> Result<u64> {
     Ok(count)
 }
 
-fn full_inchikey(key: &str) -> bool {
-    let bytes = key.as_bytes();
-    bytes.len() == 27
-        && bytes[14] == b'-'
-        && bytes[25] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(i, byte)| i == 14 || i == 25 || byte.is_ascii_uppercase())
-}
-
 fn log_chemicals(db: &Connection, log: &mut impl Write) -> Result<u64> {
     let hits = exists(db, "annotation_hits")?;
     let lookups = exists(db, "chemical_lookups")?;
@@ -315,7 +305,7 @@ fn log_chemicals(db: &Connection, log: &mut impl Write) -> Result<u64> {
     })? {
         let (key, stored, matches) = row?;
         // Short/invalid keys have no exact full-key identity to reconcile.
-        if !full_inchikey(&key) {
+        if key.parse::<InChIKey>().is_err() {
             continue;
         }
         let (state, reason) = if matches > 1 {

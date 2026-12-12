@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -50,22 +51,46 @@ fn options(db: &Path) -> EnrichOptions {
     }
 }
 
-fn sparql_row(key: &str, qid: &str, name: Option<&str>, cid: Option<&str>) -> Value {
-    let mut row = json!({
-        "inchikey": {"type": "literal", "value": key},
-        "item": {"type": "uri", "value": format!("http://www.wikidata.org/entity/{qid}")}
-    });
-    if let Some(name) = name {
-        row["name"] = json!({"type": "literal", "value": name});
-    }
-    if let Some(cid) = cid {
-        row["cid"] = json!({"type": "literal", "value": cid});
-    }
-    row
+type Item<'a> = (&'a str, Option<&'a str>, &'a [&'a str]);
+
+/// Percent-encodes `text` as SPARQL `ENCODE_FOR_URI` does.
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'~' | b'-') {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
 }
 
-fn answer(rows: Vec<Value>) -> String {
-    json!({"results": {"bindings": rows}}).to_string()
+/// The reply binding of one requested key with its items, each a QID, an English label and CIDs.
+fn binding(key: &str, items: &[Item]) -> Value {
+    let mut records = vec!["_".to_owned()];
+    for (qid, name, cids) in items {
+        records.push(format!("{qid},item,"));
+        if let Some(name) = name {
+            records.push(format!("{qid},label,{}", encode(name)));
+        }
+        for cid in *cids {
+            records.push(format!("{qid},P662,{cid}"));
+        }
+    }
+    json!({
+        "key": {"type": "literal", "value": key},
+        "recordCount": {"type": "literal", "value": records.len().to_string()},
+        "records": {"type": "literal", "value": records.join("|")}
+    })
+}
+
+fn answer(bindings: Vec<Value>) -> String {
+    json!({
+        "head": {"vars": ["key", "recordCount", "records"]},
+        "results": {"bindings": bindings}
+    })
+    .to_string()
 }
 
 fn server(replies: Vec<(u16, String)>) -> (String, thread::JoinHandle<Vec<String>>) {
@@ -142,10 +167,9 @@ fn matches_full_keys_and_preserves_ambiguous_items_and_multiple_pubchem_ids() {
     let (url, worker) = server(vec![(
         200,
         answer(vec![
-            sparql_row(B, "Q20", Some("compound beta"), Some("101")),
-            sparql_row(B, "Q20", Some("compound beta"), Some("102")),
-            sparql_row(C, "Q30", Some("compound gamma"), None),
-            sparql_row(C, "Q31", None, Some("303")),
+            binding(A, &[]),
+            binding(B, &[("Q20", Some("compound beta"), &["101", "102"])]),
+            binding(C, &[("Q30", Some("compound gamma"), &[]), ("Q31", None, &["303"])]),
         ]),
     )]);
     let result = enrich_at(&options(file.path()), &url).unwrap();
@@ -212,10 +236,10 @@ fn gateway_failure_splits_distinct_keys_and_commits_each_successful_piece() {
     let file = fixture();
     let (url, worker) = server(vec![
         (502, "Bad Gateway".into()),
-        (200, answer(vec![sparql_row(A, "Q10", Some("alpha"), None)])),
+        (200, answer(vec![binding(A, &[("Q10", Some("alpha"), &[])])])),
         (
             200,
-            answer(vec![sparql_row(B, "Q20", Some("beta"), Some("20"))]),
+            answer(vec![binding(B, &[("Q20", Some("beta"), &["20"])]), binding(C, &[])]),
         ),
     ]);
     let result = enrich_at(&options(file.path()), &url).unwrap();
@@ -243,7 +267,7 @@ fn persistent_single_key_gateway_failure_keeps_prior_piece_and_resumes() {
     let file = fixture();
     let (url, worker) = server(vec![
         (502, "Bad Gateway".into()),
-        (200, answer(vec![sparql_row(A, "Q10", None, None)])),
+        (200, answer(vec![binding(A, &[("Q10", None, &[])])])),
         (502, "Bad Gateway".into()),
         (502, "Bad Gateway".into()),
         (502, "Bad Gateway".into()),
@@ -265,7 +289,10 @@ fn persistent_single_key_gateway_failure_keeps_prior_piece_and_resumes() {
         .collect();
     assert_eq!(stored, [A]);
     drop(db);
-    let (url, worker) = server(vec![(200, answer(vec![sparql_row(B, "Q20", None, None)]))]);
+    let (url, worker) = server(vec![(
+        200,
+        answer(vec![binding(B, &[("Q20", None, &[])]), binding(C, &[])]),
+    )]);
     let result = enrich_at(&options(file.path()), &url).unwrap();
     assert_eq!(worker.join().unwrap().len(), 1);
     assert_eq!((result.reused, result.attempted), (1, 2));
@@ -277,10 +304,10 @@ fn rate_limit_waits_for_retry_after_and_continues_without_repeating_prior_keys()
     let mut opts = options(file.path());
     opts.batch_size = 1;
     let (url, worker) = server_with_retry_after(vec![
-        (200, answer(vec![]), None),
+        (200, answer(vec![binding(A, &[])]), None),
         (429, "rate limited".into(), Some("1")),
-        (200, answer(vec![sparql_row(B, "Q20", None, None)]), None),
-        (200, answer(vec![]), None),
+        (200, answer(vec![binding(B, &[("Q20", None, &[])])]), None),
+        (200, answer(vec![binding(C, &[])]), None),
     ]);
     let started = Instant::now();
     let result = enrich_at(&opts, &url).unwrap();
@@ -320,7 +347,7 @@ fn repeated_rate_limits_stop_after_three_waits_without_caching_a_failed_key() {
         .unwrap();
     assert_eq!(stored, 0);
     drop(db);
-    let (url, worker) = server(vec![(200, answer(vec![sparql_row(A, "Q10", None, None)]))]);
+    let (url, worker) = server(vec![(200, answer(vec![binding(A, &[("Q10", None, &[])])]))]);
     let result = enrich_at(&opts, &url).unwrap();
     assert_eq!(worker.join().unwrap().len(), 1);
     assert_eq!((result.reused, result.attempted), (0, 1));
@@ -331,7 +358,10 @@ fn failure_keeps_completed_batches_and_restart_processes_only_pending_keys() {
     let file = fixture();
     let mut opts = options(file.path());
     opts.batch_size = 1;
-    let (url, worker) = server(vec![(200, answer(vec![])), (429, "rate limited".into())]);
+    let (url, worker) = server(vec![
+        (200, answer(vec![binding(A, &[])])),
+        (429, "rate limited".into()),
+    ]);
     let error = enrich_at(&opts, &url).unwrap_err();
     assert!(error.to_string().contains("rate limited"));
     assert_eq!(worker.join().unwrap().len(), 2);
@@ -344,9 +374,9 @@ fn failure_keeps_completed_batches_and_restart_processes_only_pending_keys() {
     let (url, worker) = server(vec![
         (
             200,
-            answer(vec![sparql_row(B, "Q20", Some("beta"), Some("101"))]),
+            answer(vec![binding(B, &[("Q20", Some("beta"), &["101"])])]),
         ),
-        (200, answer(vec![sparql_row(C, "Q30", Some("gamma"), None)])),
+        (200, answer(vec![binding(C, &[("Q30", Some("gamma"), &[])])])),
     ]);
     let result = enrich_at(&opts, &url).unwrap();
     assert_eq!(worker.join().unwrap().len(), 2);
@@ -358,12 +388,12 @@ fn limited_rerun_advances_to_next_key_and_absent_database_is_not_created() {
     let file = fixture();
     let mut opts = options(file.path());
     opts.limit = Some(1);
-    let (url, worker) = server(vec![(200, answer(vec![]))]);
+    let (url, worker) = server(vec![(200, answer(vec![binding(A, &[])]))]);
     let result = enrich_at(&opts, &url).unwrap();
     assert_eq!(result.attempted, 1);
     assert_eq!(result.pending, 3);
     assert_eq!(worker.join().unwrap().len(), 1);
-    let (url, worker) = server(vec![(200, answer(vec![sparql_row(B, "Q20", None, None)]))]);
+    let (url, worker) = server(vec![(200, answer(vec![binding(B, &[("Q20", None, &[])])]))]);
     let result = enrich_at(&opts, &url).unwrap();
     assert_eq!((result.reused, result.attempted), (1, 1));
     assert_eq!(worker.join().unwrap().len(), 1);
@@ -390,16 +420,17 @@ fn limited_rerun_advances_to_next_key_and_absent_database_is_not_created() {
 
 #[test]
 fn chemical_entity_traits_expose_exact_identity_and_optional_metadata() {
-    let entity = super::WikidataChemical {
-        inchikey: A.to_owned(),
-        qid: "Q1".into(),
-        name: None,
-        pubchem_cids: vec!["1".into(), "2".into()],
+    let entity = chemical_identity::Chemical {
+        inchikey: A.parse().unwrap(),
+        qid: "Q1".parse().unwrap(),
+        label: None,
+        pubchem_cids: BTreeSet::from(["10".parse().unwrap(), "2".parse().unwrap()]),
     };
     assert_eq!(entity.full_inchikey(), A);
-    assert_eq!(entity.wikidata_qid(), "Q1");
+    assert_eq!(entity.wikidata_qid().to_string(), "Q1");
     assert_eq!(entity.name(), None);
-    assert_eq!(entity.pubchem_cids(), &["1", "2"]);
+    let cids: Vec<u64> = entity.pubchem_cids().iter().map(|cid| cid.get()).collect();
+    assert_eq!(cids, [2, 10], "PubChem CIDs order by number");
 }
 
 #[test]
@@ -517,6 +548,110 @@ fn incomplete_refresh_retains_prior_index_and_successful_refresh_rechecks_cached
         "SELECT wikidata_qid FROM chemical_entities WHERE inchikey=?1", [A], |row| row.get(0)
     ).unwrap();
     assert_eq!(qid, "Q99");
+}
+
+fn stored_keys(db: &Path) -> Vec<String> {
+    Connection::open(db)
+        .unwrap()
+        .prepare("SELECT inchikey FROM chemical_lookups ORDER BY inchikey")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn reply_lacking_a_requested_key_or_naming_a_malformed_item_writes_nothing() {
+    let file = fixture();
+    let (url, worker) = server(vec![
+        (200, answer(vec![binding(B, &[("Q20", None, &[])]), binding(C, &[])])),
+        (
+            200,
+            answer(vec![
+                binding(A, &[("Q0042", None, &[])]),
+                binding(B, &[("Q20", None, &[])]),
+                binding(C, &[]),
+            ]),
+        ),
+    ]);
+    let missing = enrich_at(&options(file.path()), &url).unwrap_err();
+    assert!(format!("{missing:#}").contains(&format!("lacks the requested key \"{A}\"")), "{missing:#}");
+    assert!(stored_keys(file.path()).is_empty());
+    let malformed = enrich_at(&options(file.path()), &url).unwrap_err();
+    assert!(format!("{malformed:#}").contains("invalid item"), "{malformed:#}");
+    assert_eq!(worker.join().unwrap().len(), 2);
+    assert!(stored_keys(file.path()).is_empty());
+}
+
+#[test]
+fn malformed_pubchem_cid_refuses_only_its_key_until_a_later_run() {
+    let file = fixture();
+    let (url, worker) = server(vec![(
+        200,
+        answer(vec![
+            binding(A, &[("Q10", Some("alpha"), &["0101"])]),
+            binding(B, &[("Q20", None, &["20"])]),
+            binding(C, &[]),
+        ]),
+    )]);
+    let result = enrich_at(&options(file.path()), &url).unwrap();
+    worker.join().unwrap();
+    assert_eq!(
+        (result.attempted, result.refused, result.matched, result.not_found),
+        (3, 1, 1, 1)
+    );
+    assert_eq!(stored_keys(file.path()), [B, C]);
+
+    let (url, worker) = server(vec![(200, answer(vec![binding(A, &[("Q10", None, &["101"])])]))]);
+    let result = enrich_at(&options(file.path()), &url).unwrap();
+    let requests = worker.join().unwrap();
+    assert!(requests[0].contains(A) && !requests[0].contains(B));
+    assert_eq!((result.reused, result.matched, result.refused), (2, 1, 0));
+}
+
+#[test]
+fn malformed_pubchem_cid_in_the_snapshot_refuses_only_its_key() {
+    let file = fixture();
+    let rows = format!(
+        "item,key,cid,name\nhttp://www.wikidata.org/entity/Q10,{A},0101,alpha\n\
+         http://www.wikidata.org/entity/Q30,{C},,gamma\n\
+         http://www.wikidata.org/entity/Q31,{C},303,\n"
+    );
+    let count = json!({"results":{"bindings":[{"count":{"value":"3"}}]}}).to_string();
+    let (url, worker) = server(vec![(200, count), (200, rows)]);
+    super::refresh_at(file.path(), &url).unwrap();
+    worker.join().unwrap();
+    let result = enrich_at(&options(file.path()), "http://127.0.0.1:1/sparql").unwrap();
+    assert_eq!(
+        (result.refused, result.not_found, result.ambiguous),
+        (1, 1, 1)
+    );
+    assert_eq!(stored_keys(file.path()), [B, C]);
+}
+
+#[test]
+fn keys_that_are_not_full_inchikeys_are_counted_but_never_looked_up() {
+    const SHORT: &str = "BSYNRYMUTXBXSQ";
+    let file = fixture();
+    Connection::open(file.path())
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO annotation_hits VALUES(2,'f6',1,'{SHORT}'),(2,'f7',1,'not an inchikey')"
+        ))
+        .unwrap();
+    let (url, worker) = server(vec![(
+        200,
+        answer(vec![binding(A, &[]), binding(B, &[]), binding(C, &[])]),
+    )]);
+    let result = enrich_at(&options(file.path()), &url).unwrap();
+    let requests = worker.join().unwrap();
+    assert!(!requests[0].contains(SHORT));
+    assert_eq!(
+        (result.distinct_keys, result.not_full_keys, result.attempted),
+        (3, 2, 3)
+    );
+    assert_eq!(stored_keys(file.path()), [A, B, C]);
 }
 
 #[test]

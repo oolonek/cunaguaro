@@ -1,12 +1,12 @@
 //! A complete, replaceable local mirror of QLever Wikidata's truthy P235 index.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use chemical_identity::{Answer, Chemical, InChIKey, MalformedCid, PubchemCid, Qid};
+use chemical_identity::{Answer, InChIKey, Qid, RawChemical};
 use reqwest::blocking::Client;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
@@ -280,32 +280,24 @@ pub(super) fn lookup(db: &Connection, keys: &[InChIKey]) -> Result<Answers> {
     let mut query = db.prepare(
         "SELECT i.wikidata_qid,i.name,c.pubchem_cid FROM wikidata_chemical_index i
          LEFT JOIN wikidata_chemical_cids c USING(inchikey,wikidata_qid)
-         WHERE i.inchikey=?1 ORDER BY i.wikidata_qid",
+         WHERE i.inchikey=?1",
     )?;
     let mut answers = BTreeMap::new();
     for &inchikey in keys {
-        let mut chemicals: Vec<Chemical> = Vec::new();
-        let mut malformed = None;
+        let mut items = BTreeMap::<Qid, RawChemical>::new();
         let mut rows = query.query([inchikey.as_str()])?;
         while let Some(row) = rows.next()? {
             let qid: Qid = row.get_ref(0)?.as_str()?.parse()
                 .with_context(|| format!("chemical index holds an invalid QID for {inchikey}"))?;
-            if chemicals.last().is_none_or(|chemical| chemical.qid != qid) {
-                chemicals.push(Chemical { inchikey, qid, label: row.get(1)?, pubchem_cids: BTreeSet::new() });
+            let item = items.entry(qid).or_default();
+            if item.label.is_none() {
+                item.label = row.get(1)?;
             }
-            let chemical = chemicals.last_mut().expect("chemical was appended");
-            if let Some(cid) = row.get_ref(2)?.as_str_or_null()? {
-                match cid.parse::<PubchemCid>() {
-                    Ok(cid) => {
-                        chemical.pubchem_cids.insert(cid);
-                    }
-                    Err(source) => {
-                        malformed.get_or_insert(MalformedCid { qid, source });
-                    }
-                }
+            if let Some(cid) = row.get(2)? {
+                item.pubchem_cids.insert(cid);
             }
         }
-        answers.insert(inchikey, malformed.map_or_else(|| Ok(Answer::from_items(chemicals)), Err));
+        answers.insert(inchikey, Answer::from_raw_items(inchikey, items));
     }
     Ok(answers)
 }

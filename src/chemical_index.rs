@@ -1,15 +1,17 @@
 //! A complete, replaceable local mirror of QLever Wikidata's truthy P235 index.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use chemical_identity::{Answer, InChIKey, Qid, RawChemical};
 use reqwest::blocking::Client;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
-use super::{WikidataChemical, parse_qid};
+use super::Answers;
 use crate::qlever::request;
 
 pub const QLEVER: &str = "https://qlever.dev/api/wikidata";
@@ -156,7 +158,9 @@ pub(super) fn refresh_with_page_size(database: &Path, endpoint: &str, page_size:
                 received += 1;
                 ensure!(received <= page_size, "QLever P235 page exceeded LIMIT {page_size}");
                 let item = row.get(0).context("QLever row has no item")?;
-                let qid = parse_qid(item)?;
+                let qid = Qid::from_entity_iri(item)
+                    .with_context(|| format!("QLever P235 row item {item}"))?
+                    .to_string();
                 let key = row.get(1).context("QLever row has no InChIKey")?;
                 ensure!(!key.is_empty(), "QLever row has an empty P235 InChIKey for {qid}");
                 let name = row.get(3).filter(|value| !value.is_empty());
@@ -270,38 +274,30 @@ pub fn copy_snapshot(source: &Path, destination: &Path) -> Result<Snapshot> {
     })
 }
 
-pub(super) fn lookup(
-    db: &Connection,
-    keys: &[String],
-) -> Result<Vec<(String, Vec<WikidataChemical>)>> {
+/// Builds each key's items from the snapshot and decides with `chemical-identity`, as a live
+/// lookup does. A malformed PubChem CID refuses only its key.
+pub(super) fn lookup(db: &Connection, keys: &[InChIKey]) -> Result<Answers> {
     let mut query = db.prepare(
         "SELECT i.wikidata_qid,i.name,c.pubchem_cid FROM wikidata_chemical_index i
          LEFT JOIN wikidata_chemical_cids c USING(inchikey,wikidata_qid)
-         WHERE i.inchikey=?1 ORDER BY i.wikidata_qid,c.pubchem_cid",
+         WHERE i.inchikey=?1",
     )?;
-    let mut result = Vec::with_capacity(keys.len());
-    for key in keys {
-        let mut matches: Vec<WikidataChemical> = Vec::new();
-        let mut rows = query.query([key])?;
+    let mut answers = BTreeMap::new();
+    for &inchikey in keys {
+        let mut items = BTreeMap::<Qid, RawChemical>::new();
+        let mut rows = query.query([inchikey.as_str()])?;
         while let Some(row) = rows.next()? {
-            let qid: &str = row.get_ref(0)?.as_str()?;
-            if matches.last().is_none_or(|entity| entity.qid != qid) {
-                matches.push(WikidataChemical {
-                    inchikey: key.clone(),
-                    qid: qid.to_owned(),
-                    name: row.get(1)?,
-                    pubchem_cids: Vec::new(),
-                });
+            let qid: Qid = row.get_ref(0)?.as_str()?.parse()
+                .with_context(|| format!("chemical index holds an invalid QID for {inchikey}"))?;
+            let item = items.entry(qid).or_default();
+            if item.label.is_none() {
+                item.label = row.get(1)?;
             }
-            if let Some(cid) = row.get::<_, Option<String>>(2)? {
-                matches
-                    .last_mut()
-                    .expect("chemical was appended")
-                    .pubchem_cids
-                    .push(cid);
+            if let Some(cid) = row.get(2)? {
+                item.pubchem_cids.insert(cid);
             }
         }
-        result.push((key.clone(), matches));
+        answers.insert(inchikey, Answer::from_raw_items(inchikey, items));
     }
-    Ok(result)
+    Ok(answers)
 }

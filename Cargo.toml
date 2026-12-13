@@ -7,12 +7,14 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 anyhow = "1"
+chemical-identity = { git = "https://github.com/commons-research/chemical-identity", branch = "main" }
 csv = "1"
 clap = { version = "4", features = ["derive"] }
 indicatif = "0.18"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls", "json", "query"] }
 rusqlite = "0.37"
 serde_json = "1"
+taxon-names = { git = "https://github.com/commons-research/taxon-names", branch = "main" }
 
 [dev-dependencies]
 tempfile = "3"

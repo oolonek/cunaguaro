@@ -22,6 +22,7 @@ fn snapshot(path: &Path) -> Connection {
          ) WITHOUT ROWID;
          INSERT INTO wikidata_taxon_names VALUES
             ('Alpha species','Q1'),('Ambiguous species','Q2'),('Ambiguous species','Q3'),
+            ('Ambiguous species','Q10'),
             ('Conflicting species','Q4'),('Datura stramonium','Q30959');
          INSERT INTO wikidata_taxon_ids VALUES
             ('Q30959','P10585','34B7C'),('Q30959','P846','2928751'),
@@ -55,10 +56,16 @@ fn exact_taxon_resolution_preserves_every_identifier_and_records_ambiguity() {
     assert_eq!(results.len(), 5);
     assert_eq!(results[0].qid.as_deref(), Some("Q30959"));
     assert_eq!(results[0].catalogue_of_life_id.as_deref(), Some("34B7C"));
-    assert!(results[1].error.as_deref().unwrap().contains("Q2, Q3"));
+    assert!(results[1].error.as_deref().unwrap().contains("Q10, Q2, Q3"));
     assert!(results[2].error.as_deref().unwrap().contains("no unambiguous"));
-    assert!(results[3].error.as_deref().unwrap().contains("multiple Catalogue of Life IDs"));
+    assert_eq!(results[3].qid.as_deref(), Some("Q4"));
+    assert_eq!(results[3].catalogue_of_life_id, None);
     assert_eq!(results[4].qid.as_deref(), Some("Q1"));
+    let catalogue_of_life_ids: Vec<String> = db.prepare(
+        "SELECT identifier FROM taxon_resolution_ids WHERE taxon_id=4 AND property='P10585' ORDER BY identifier"
+    ).unwrap().query_map([], |row| row.get(0)).unwrap()
+        .collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(catalogue_of_life_ids, ["A", "B"]);
     let identifiers = db.prepare(
         "SELECT property,identifier FROM taxon_resolution_ids WHERE taxon_id=1 ORDER BY property,identifier"
     ).unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
@@ -104,6 +111,23 @@ fn new_snapshot_generation_reconciles_old_successes_and_prunes_stale_ids() {
         params![1], |row| Ok((row.get(0)?,row.get(1)?))
     ).unwrap();
     assert_eq!(resolution, (None,None));
+}
+
+#[test]
+fn lowercase_multi_word_name_matches_through_its_capitalised_spelling() {
+    let folder = tempdir().unwrap();
+    let index = folder.path().join("taxa.sqlite");
+    let job = folder.path().join("job.sqlite");
+    let _snapshot = snapshot(&index);
+    let db = Connection::open(&job).unwrap();
+    db.execute_batch(
+        "CREATE TABLE taxa(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+         INSERT INTO taxa VALUES(1,'datura stramonium'),(2,'alpha');"
+    ).unwrap();
+    let results = enrich(&job, &index, false, false).unwrap();
+    assert_eq!(results[0].qid.as_deref(), Some("Q30959"));
+    assert_eq!(results[0].catalogue_of_life_id.as_deref(), Some("34B7C"));
+    assert!(results[1].error.as_deref().unwrap().contains("no unambiguous"));
 }
 
 #[test]

@@ -9,17 +9,21 @@ mod index;
 pub use index::{QLEVER, Snapshot, copy_snapshot};
 use index::refresh_at;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use chemical_identity::{Answer, Chemical, InChIKey, Lookup, MalformedCid, PubchemCid, Qid};
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, RETRY_AFTER};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
+
+/// The decision for each looked-up key, or the malformed PubChem CID that refuses it.
+type Answers = BTreeMap<InChIKey, Result<Answer, MalformedCid>>;
 
 #[derive(Debug)]
 struct RateLimited(Duration);
@@ -83,36 +87,27 @@ impl ChemicalStructure for String {
 /// A Wikidata item whose exact P235 statement identifies a chemical structure.
 /// Neither the item nor a spectral-library hit proves presence in a sample.
 pub trait ChemicalEntity: ChemicalStructure {
-    fn wikidata_qid(&self) -> &str;
+    fn wikidata_qid(&self) -> Qid;
     fn name(&self) -> Option<&str>;
-    fn pubchem_cids(&self) -> &[String];
+    fn pubchem_cids(&self) -> &BTreeSet<PubchemCid>;
 }
 
-/// Metadata for one Wikidata item, retaining every distinct PubChem CID (P662).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WikidataChemical {
-    pub inchikey: String,
-    pub qid: String,
-    pub name: Option<String>,
-    pub pubchem_cids: Vec<String>,
-}
-
-impl ChemicalStructure for WikidataChemical {
+impl ChemicalStructure for Chemical {
     fn full_inchikey(&self) -> &str {
-        &self.inchikey
+        self.inchikey.as_str()
     }
 }
 
-impl ChemicalEntity for WikidataChemical {
-    fn wikidata_qid(&self) -> &str {
-        &self.qid
+impl ChemicalEntity for Chemical {
+    fn wikidata_qid(&self) -> Qid {
+        self.qid
     }
 
     fn name(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.label.as_deref()
     }
 
-    fn pubchem_cids(&self) -> &[String] {
+    fn pubchem_cids(&self) -> &BTreeSet<PubchemCid> {
         &self.pubchem_cids
     }
 }
@@ -138,6 +133,10 @@ pub struct Summary {
     pub matched: usize,
     pub not_found: usize,
     pub ambiguous: usize,
+    /// Distinct library keys that are not full InChIKeys, never looked up.
+    pub not_full_keys: usize,
+    /// Keys left without an answer because an item states a malformed PubChem CID.
+    pub refused: usize,
 }
 
 /// Resolve current full InChIKeys against a complete local snapshot, if present,
@@ -171,7 +170,7 @@ fn pending_keys(
     options: &EnrichOptions,
     summary: &mut Summary,
     generation: Option<i64>,
-) -> Result<Vec<String>> {
+) -> Result<Vec<InChIKey>> {
     let sql = if generation.is_some() {
         "SELECT k.inchikey, l.status, v.generation FROM (
              SELECT DISTINCT h.library_inchikey AS inchikey
@@ -192,6 +191,10 @@ fn pending_keys(
     let mut rows = query.query([])?;
     let mut pending = Vec::new();
     while let Some(row) = rows.next()? {
+        let Ok(key) = row.get_ref(0)?.as_str()?.parse::<InChIKey>() else {
+            summary.not_full_keys += 1;
+            continue;
+        };
         summary.distinct_keys += 1;
         let status: Option<&str> = row.get_ref(1)?.as_str().ok();
         let lookup_generation: Option<i64> = row.get(2)?;
@@ -202,68 +205,18 @@ fn pending_keys(
         }
         summary.pending += 1;
         if pending.len() < options.limit.unwrap_or(usize::MAX) {
-            pending.push(row.get(0)?);
+            pending.push(key);
         }
     }
     Ok(pending)
 }
 
-fn sparql_query(keys: &[String]) -> Result<String> {
-    let mut query = String::from(
-        "PREFIX wdt: <http://www.wikidata.org/prop/direct/>\n\
-         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n\
-         SELECT DISTINCT ?inchikey ?item ?name ?cid WHERE {\n\
-         VALUES ?inchikey {",
-    );
-    for key in keys {
-        query.push(' ');
-        query.push_str(&serde_json::to_string(key)?);
-    }
-    query.push_str(
-        " }\n?item wdt:P235 ?inchikey .\n\
-         OPTIONAL { ?item rdfs:label ?name FILTER(LANG(?name) = \"en\") }\n\
-         OPTIONAL { ?item wdt:P662 ?cid }\n}",
-    );
-    Ok(query)
-}
-
-fn binding<'a>(row: &'a Value, name: &str) -> Result<Option<&'a str>> {
-    match row.get(name) {
-        None => Ok(None),
-        Some(field) => field["value"]
-            .as_str()
-            .map(Some)
-            .with_context(|| format!("WDQS binding {name} is not a string")),
-    }
-}
-
-fn required_binding<'a>(row: &'a Value, name: &str) -> Result<&'a str> {
-    binding(row, name)?.with_context(|| format!("WDQS binding {name} is missing"))
-}
-
-fn parse_qid(uri: &str) -> Result<&str> {
-    let qid = uri
-        .strip_prefix("http://www.wikidata.org/entity/")
-        .or_else(|| uri.strip_prefix("https://www.wikidata.org/entity/"))
-        .context("WDQS item is not a Wikidata entity URI")?;
-    ensure!(
-        qid.strip_prefix('Q')
-            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())),
-        "WDQS returned invalid item QID: {uri}"
-    );
-    Ok(qid)
-}
-
-fn lookup_batch(
-    client: &Client,
-    endpoint: &str,
-    keys: &[String],
-) -> Result<Vec<(String, Vec<WikidataChemical>)>> {
-    let query = sparql_query(keys)?;
+fn lookup_batch(client: &Client, endpoint: &str, keys: &[InChIKey]) -> Result<Answers> {
+    let lookup = Lookup::new(keys);
     let response = client
         .get(endpoint)
         .header(ACCEPT, "application/sparql-results+json")
-        .query(&[("query", query.as_str()), ("format", "json")])
+        .query(&[("query", lookup.query()), ("format", "json")])
         .send()
         .context("Wikidata Query Service request")?;
     if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -278,74 +231,33 @@ fn lookup_batch(
             ))?;
         return Err(RateLimited(Duration::from_secs(seconds.max(1))).into());
     }
-    let response: Value = response
+    let reply: Value = response
         .error_for_status()?
         .json()
         .context("WDQS JSON response")?;
-    let rows = response["results"]["bindings"]
-        .as_array()
-        .context("WDQS response is missing results.bindings")?;
-    let mut grouped: BTreeMap<&str, BTreeMap<String, WikidataChemical>> = keys
-        .iter()
-        .map(|key| (key.as_str(), BTreeMap::new()))
-        .collect();
-    for row in rows {
-        let inchikey = required_binding(row, "inchikey")?;
-        let entities = grouped
-            .get_mut(inchikey)
-            .with_context(|| format!("WDQS returned an unrequested InChIKey: {inchikey}"))?;
-        let qid = parse_qid(required_binding(row, "item")?)?;
-        let name = binding(row, "name")?;
-        let cid = binding(row, "cid")?;
-        let chemical = entities
-            .entry(qid.to_owned())
-            .or_insert_with(|| WikidataChemical {
-                inchikey: inchikey.to_owned(),
-                qid: qid.to_owned(),
-                name: name.map(str::to_owned),
-                pubchem_cids: Vec::new(),
-            });
-        if let Some(name) = name {
-            if let Some(existing) = chemical.name.as_deref() {
-                ensure!(
-                    existing == name,
-                    "WDQS gave conflicting English labels for {qid}"
-                );
-            } else {
-                chemical.name = Some(name.to_owned());
-            }
-        }
-        if let Some(cid) = cid {
-            chemical.pubchem_cids.push(cid.to_owned());
-        }
-    }
-    Ok(grouped
-        .into_iter()
-        .map(|(key, entities)| {
-            let mut entities = entities.into_values().collect::<Vec<_>>();
-            for entity in &mut entities {
-                entity.pubchem_cids.sort_unstable();
-                entity.pubchem_cids.dedup();
-            }
-            (key.to_owned(), entities)
-        })
-        .collect())
+    lookup.parse(&reply).context("Wikidata Query Service reply")
 }
 
 fn save_batch(
     db: &mut Connection,
-    matches: &[(String, Vec<WikidataChemical>)],
+    answers: &Answers,
     summary: &mut Summary,
     generation: Option<i64>,
     verbose: bool,
 ) -> Result<()> {
     let tx = db.transaction()?;
-    for (inchikey, entities) in matches {
-        let status = match entities.len() {
-            0 => "not_found",
-            1 => "matched",
-            _ => "ambiguous",
+    for (inchikey, answer) in answers {
+        summary.attempted += 1;
+        let Ok(answer) = answer else {
+            summary.refused += 1;
+            continue;
         };
+        let (status, entities) = match answer {
+            Answer::Matched(chemical) => ("matched", std::slice::from_ref(chemical)),
+            Answer::Ambiguous(chemicals) => ("ambiguous", chemicals.as_slice()),
+            Answer::NotFound => ("not_found", [].as_slice()),
+        };
+        let inchikey = inchikey.as_str();
         tx.execute(
             "INSERT INTO chemical_lookups(inchikey,status) VALUES(?1,?2)
              ON CONFLICT(inchikey) DO UPDATE SET status=excluded.status,
@@ -357,14 +269,15 @@ fn save_batch(
             [inchikey],
         )?;
         for entity in entities {
+            let qid = entity.qid.to_string();
             tx.execute(
                 "INSERT INTO chemical_entities(inchikey,wikidata_qid,name) VALUES(?1,?2,?3)",
-                params![inchikey, entity.qid, entity.name],
+                params![inchikey, qid, entity.label],
             )?;
             for cid in &entity.pubchem_cids {
                 tx.execute(
                     "INSERT INTO chemical_pubchem_ids(inchikey,wikidata_qid,pubchem_cid) VALUES(?1,?2,?3)",
-                    params![inchikey, entity.qid, cid],
+                    params![inchikey, qid, cid.to_string()],
                 )?;
             }
         }
@@ -375,32 +288,35 @@ fn save_batch(
                 params![inchikey, generation],
             )?;
         }
-        match status {
-            "matched" => summary.matched += 1,
-            "not_found" => summary.not_found += 1,
-            _ => summary.ambiguous += 1,
+        match answer {
+            Answer::Matched(_) => summary.matched += 1,
+            Answer::NotFound => summary.not_found += 1,
+            Answer::Ambiguous(_) => summary.ambiguous += 1,
         }
-        summary.attempted += 1;
     }
     tx.commit()?;
-    if verbose {
-        for (inchikey, entities) in matches {
-            if entities.is_empty() {
+    for (inchikey, answer) in answers {
+        let entities = match answer {
+            Err(refused) => {
+                eprintln!("{inchikey}: refused, {refused}: {}", refused.source);
+                continue;
+            }
+            Ok(_) if !verbose => continue,
+            Ok(Answer::NotFound) => {
                 eprintln!("{inchikey}: not_found");
+                continue;
             }
-            for entity in entities {
-                let status = if entities.len() == 1 {
-                    "matched"
-                } else {
-                    "ambiguous"
-                };
-                eprintln!(
-                    "{inchikey}: {status} QID={} name={} PubChem CIDs={:?}",
-                    entity.wikidata_qid(),
-                    entity.name().unwrap_or("-"),
-                    entity.pubchem_cids()
-                );
-            }
+            Ok(Answer::Matched(chemical)) => std::slice::from_ref(chemical),
+            Ok(Answer::Ambiguous(chemicals)) => chemicals.as_slice(),
+        };
+        let status = if entities.len() == 1 { "matched" } else { "ambiguous" };
+        for entity in entities {
+            let cids: Vec<u64> = entity.pubchem_cids().iter().map(|cid| cid.get()).collect();
+            eprintln!(
+                "{inchikey}: {status} QID={} name={} PubChem CIDs={cids:?}",
+                entity.wikidata_qid(),
+                entity.name().unwrap_or("-"),
+            );
         }
     }
     Ok(())
@@ -410,7 +326,7 @@ fn run_batch(
     client: &Client,
     endpoint: &str,
     db: &mut Connection,
-    keys: &[String],
+    keys: &[InChIKey],
     next_request: &mut Instant,
     summary: &mut Summary,
     verbose: bool,
@@ -425,8 +341,8 @@ fn run_batch(
         let result = lookup_batch(client, endpoint, keys);
         *next_request = Instant::now() + Duration::from_secs(1);
         match result {
-            Ok(matches) => {
-                save_batch(db, &matches, summary, None, verbose)?;
+            Ok(answers) => {
+                save_batch(db, &answers, summary, None, verbose)?;
                 progress.inc(keys.len() as u64);
                 return Ok(());
             }
@@ -522,8 +438,8 @@ fn enrich_at(options: &EnrichOptions, endpoint: &str) -> Result<Summary> {
     }
     if let Some(generation) = generation {
         for batch in keys.chunks(options.batch_size) {
-            let matches = index::lookup(shared.as_ref().unwrap_or(&db), batch)?;
-            save_batch(&mut db, &matches, &mut summary, Some(generation), options.verbose)?;
+            let answers = index::lookup(shared.as_ref().unwrap_or(&db), batch)?;
+            save_batch(&mut db, &answers, &mut summary, Some(generation), options.verbose)?;
         }
         return Ok(summary);
     }

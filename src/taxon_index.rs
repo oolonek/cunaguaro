@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
+use taxon_names::wikidata_lookup::Qid;
 
 use crate::qlever::request;
 
@@ -72,20 +73,6 @@ fn property(uri: &str) -> Result<&'static str> {
         .find(|known| *known == code)
         .with_context(|| format!("QLever returned an unexpected property: {uri}"))
 }
-
-fn qid(uri: &str) -> Result<&str> {
-    let id = uri
-        .strip_prefix("http://www.wikidata.org/entity/")
-        .or_else(|| uri.strip_prefix("https://www.wikidata.org/entity/"))
-        .with_context(|| format!("QLever item is not a Wikidata entity URI: {uri}"))?;
-    ensure!(
-        id.strip_prefix('Q')
-            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())),
-        "QLever returned an invalid item QID: {uri}"
-    );
-    Ok(id)
-}
-
 
 fn counts(client: &Client, endpoint: &str) -> Result<[u64; 5]> {
     let response: Value = request(client, endpoint, COUNT, "application/sparql-results+json", None)?
@@ -187,7 +174,9 @@ fn refresh_with_page_size(database: &Path, endpoint: &str, page_size: u64) -> Re
                     received += 1;
                     ensure!(received <= page_size, "QLever {code} page exceeded LIMIT {page_size}");
                     let uri = row.get(0).context("QLever taxon row has no item")?;
-                    let item = qid(uri)?;
+                    let item = Qid::from_entity_iri(uri)
+                        .with_context(|| format!("QLever taxon row item {uri}"))?
+                        .to_string();
                     let value = row.get(1).context("QLever taxon row has no value")?;
                     ensure!(!value.is_empty(), "QLever returned an empty {code} value for {item}");
                     if *code == "P225" {
